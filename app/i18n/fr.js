@@ -77,6 +77,8 @@ export default {
     globalTrend: 'Tendance globale du marché',
     newCard: 'Nouvelle carte',
     searchPlaceholder: 'Rechercher une carte...',
+    scanToSearch: 'Scanner pour rechercher',
+    scanResultsTitle: 'Résultats du scan',
     searching: 'Recherche en cours...',
     noResults: 'Aucun résultat trouvé',
     noPriceYet: 'Pas de prix',
