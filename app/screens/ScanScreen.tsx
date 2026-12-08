@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { StyleSheet, View, Text, TouchableOpacity, SafeAreaView, Alert, Image, ActivityIndicator, Dimensions, FlatList, Modal, Pressable, ScrollView, TextInput, LayoutChangeEvent, Keyboard, Platform } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { Colors } from '../constants/Colors';
 import { Camera, useCameraDevice } from 'react-native-vision-camera';
@@ -21,6 +21,7 @@ import Constants from 'expo-constants';
 import OpenAI from 'openai';
 import SupabaseService from '../lib/supabase';
 import { stripCardLevelPrefix } from '../lib/cardSearch';
+import { endMarketScanRequest, isMarketScanRequest, publishMarketScan } from '../lib/marketScan';
 import { Session } from '@supabase/supabase-js';
 import * as FileSystem from 'expo-file-system';
 import * as ImageManipulator from 'expo-image-manipulator';
@@ -417,6 +418,9 @@ function extractScanFromOcrText(text: string, imagePath: string): ScanResult | n
 
 export default function ScanScreen() {
   const router = useRouter();
+  const params = useLocalSearchParams<{ intent?: string | string[] }>();
+  const scanIntent = Array.isArray(params.intent) ? params.intent[0] : params.intent;
+  const isMarketLookup = scanIntent === 'market' || isMarketScanRequest();
   const camera = useRef<Camera>(null);
   const { t, i18n } = useTranslation();
   const { isDarkMode } = useTheme();
@@ -464,6 +468,8 @@ export default function ScanScreen() {
   const captureInFlightRef = useRef(false);
   const isProcessingRef = useRef(false);
   const pendingRatePromptRef = useRef(false);
+  const handedOffRef = useRef(false);
+  const [handingOff, setHandingOff] = useState(false);
   const [showRateModal, setShowRateModal] = useState(false);
 
   // Récupérer la caméra arrière
@@ -499,6 +505,12 @@ export default function ScanScreen() {
       }
     };
   }, []);
+
+  useFocusEffect(
+    useCallback(() => {
+      return () => endMarketScanRequest();
+    }, [])
+  );
 
   // Vérifier les changements de langue au focus
   useEffect(() => {
@@ -681,8 +693,14 @@ export default function ScanScreen() {
     setCameraViewSize({ width, height });
   };
 
+  const leaveToMarket = () => {
+    handedOffRef.current = true;
+    setHandingOff(true);
+    router.back();
+  };
+
   // Fonction pour rechercher les cartes correspondantes (Pokémon : Nom+HP ; Trainer : Nom sans HP)
-  const searchMatchingCards = async (scanResult: ScanResult) => {
+  const searchMatchingCards = async (scanResult: ScanResult, applyState = true): Promise<OfficialCard[]> => {
     const searchStartTime = Date.now();
     console.log(`🕐 [${new Date().toISOString()}] Database search STARTED for:`, JSON.stringify(scanResult));
     
@@ -769,19 +787,60 @@ export default function ScanScreen() {
         console.log(`⏱️ [${new Date().toISOString()}] Results sorting completed in ${sortEndTime - sortStartTime}ms`);
       }
       
-      setMatchingCards(allCards);
+      if (applyState) setMatchingCards(allCards);
       
       const searchEndTime = Date.now();
       const totalSearchTime = searchEndTime - searchStartTime;
       console.log(`🏁 [${new Date().toISOString()}] Database search COMPLETED in ${totalSearchTime}ms total, found ${allCards.length} cards`);
+      return allCards;
       
     } catch (error) {
       const errorTime = Date.now();
       console.error(`🔴 [${new Date().toISOString()}] Database search failed after ${errorTime - searchStartTime}ms:`, error);
-      setMatchingCards([]);
+      if (applyState) setMatchingCards([]);
+      return [];
     } finally {
       setIsLoadingCards(false);
     }
+  };
+
+  // Recherche marché : renvoyer les correspondances cotées, sans toucher à la collection
+  const presentMarketLookup = async (cards: OfficialCard[], chosen: ScanResult): Promise<boolean> => {
+    if (!isMarketLookup) return false;
+
+    if (cards.length === 0) {
+      const name = chosen.pokemonName?.trim() || '';
+      if (name.length < 2) return false;
+      publishMarketScan({ query: name });
+      leaveToMarket();
+      return true;
+    }
+
+    const ids = cards.map((card) => card.id);
+    const { data } = await SupabaseService.searchMarketCards({ cardIds: ids, limit: ids.length });
+    const byId = new Map((data || []).map((row: { card_id: string }) => [row.card_id, row]));
+    const results = cards.map((card) => {
+      const priced = byId.get(card.id) as {
+        card_name?: string;
+        price_mid?: number | null;
+        image_small?: string | null;
+        edition_name?: string;
+        lang?: string | null;
+      } | undefined;
+      const numberLabel = card.number ? `n° ${card.number}` : '';
+      const editionName = priced?.edition_name || card.edition?.name || '';
+      return {
+        card_id: card.id,
+        card_name: priced?.card_name || card.name,
+        price_mid: priced?.price_mid != null ? Number(priced.price_mid) : null,
+        image_small: priced?.image_small || card.image_small,
+        edition_name: [editionName, numberLabel].filter(Boolean).join(' · '),
+        lang: priced?.lang ?? null,
+      };
+    });
+    publishMarketScan({ cards: results });
+    leaveToMarket();
+    return true;
   };
 
   // Analyse : OpenAI + OCR en parallèle (OCR local souvent prêt avant la vision)
@@ -809,7 +868,11 @@ export default function ScanScreen() {
 
       if (chosen && (chosen.pokemonName || chosen.cardNumber || chosen.healthPoints)) {
         setScanResult(chosen);
-        await searchMatchingCards(chosen);
+        const cards = await searchMatchingCards(chosen, !isMarketLookup);
+        if (isMarketLookup) {
+          const handedOff = await presentMarketLookup(cards, chosen);
+          if (!handedOff) setMatchingCards(cards);
+        }
         return;
       }
 
@@ -830,7 +893,7 @@ export default function ScanScreen() {
     } finally {
       isProcessingRef.current = false;
       setIsProcessing(false);
-      if (pendingRatePromptRef.current) {
+      if (pendingRatePromptRef.current && !handedOffRef.current) {
         pendingRatePromptRef.current = false;
         setTimeout(() => setShowRateModal(true), 700);
       }
@@ -840,6 +903,13 @@ export default function ScanScreen() {
 
   // Sélectionner une carte et ouvrir le modal
   const handleCardPress = (card: OfficialCard) => {
+    if (isMarketLookup) {
+      void presentMarketLookup([card], {
+        ...scanResult,
+        pokemonName: card.name,
+      });
+      return;
+    }
     setSelectedCard(card);
     setSelectedFinish(scanResult.finish || finishFromRarity(card.rarity));
     setSelectedCondition(null);
@@ -1016,6 +1086,25 @@ export default function ScanScreen() {
 
   // Fonction pour sélectionner une carte depuis la recherche
   const handleCardSelectFromSearch = async (card: any) => {
+    if (isMarketLookup) {
+      setShowSuggestions(false);
+      setSearchQuery('');
+      Keyboard.dismiss();
+      const numberLabel = card.number ? `n° ${card.number}` : '';
+      publishMarketScan({
+        cards: [{
+          card_id: card.card_id,
+          card_name: card.card_name,
+          price_mid: card.price_mid != null ? Number(card.price_mid) : null,
+          image_small: card.image_small,
+          edition_name: [card.edition_name, numberLabel].filter(Boolean).join(' · '),
+          lang: card.lang || null,
+        }],
+      });
+      leaveToMarket();
+      return;
+    }
+
     setShowSuggestions(false);
     setSearchQuery('');
     Keyboard.dismiss();
@@ -1108,7 +1197,19 @@ export default function ScanScreen() {
                       <Text style={[styles.suggestionSubtitle, { color: colors.text.secondary }]}>{item.edition_name}</Text>
                     )}
                   </View>
-                  <Ionicons name="add-circle" size={24} color={colors.primary} />
+                  {isMarketLookup ? (
+                    item.price_mid != null && item.price_mid !== undefined ? (
+                      <Text style={{ color: colors.text.secondary, fontWeight: 'bold' }}>
+                        {Number(item.price_mid).toFixed(2)} €
+                      </Text>
+                    ) : (
+                      <Text style={{ color: colors.text.secondary, fontStyle: 'italic', fontSize: 12 }}>
+                        {t('market.noPriceYet')}
+                      </Text>
+                    )
+                  ) : (
+                    <Ionicons name="add-circle" size={24} color={colors.primary} />
+                  )}
                 </View>
               </TouchableOpacity>
             )}
@@ -1145,7 +1246,9 @@ export default function ScanScreen() {
         <TouchableOpacity style={styles.backButton} onPress={() => router.back()}>
           <Ionicons name="arrow-back" size={24} color={colors.text.primary} />
         </TouchableOpacity>
-        <Text style={[styles.title, { color: colors.text.primary }]}>{t('scan.scanCard')}</Text>
+        <Text style={[styles.title, { color: colors.text.primary }]}>
+          {isMarketLookup ? t('market.scanToSearch') : t('scan.scanCard')}
+        </Text>
         <View style={styles.headerRight}>
           {!photoUri && !scanError && (
             <TouchableOpacity
@@ -1212,7 +1315,7 @@ export default function ScanScreen() {
             <View style={styles.backgroundOverlay} />
             
             {/* Overlay de traitement */}
-            {isProcessing && (
+            {(isProcessing || handingOff) && (
               <View style={styles.processingOverlay}>
                 <ActivityIndicator size="large" color="#FFFFFF" />
                 <Text style={styles.processingText}>{t('scan.analyzingCard')}</Text>
@@ -1234,7 +1337,7 @@ export default function ScanScreen() {
             )}
 
             {/* Contenu principal - remontée aux 2/3 */}
-            {!isProcessing && !scanError && (
+            {!isProcessing && !scanError && !handingOff && (
               <>
                 {matchingCards.length > 0 ? (
                   // Cartes correspondantes + recherche manuelle si absente de la liste
@@ -1363,7 +1466,7 @@ export default function ScanScreen() {
       )}
 
       {/* Bouton pour scanner à nouveau */}
-      {(photoUri && !scanError && !isLoadingCards) && (
+      {(photoUri && !scanError && !isLoadingCards && !handingOff) && (
         <View style={[styles.circularButtonContainer, { bottom: 16 + insets.bottom }]}>
           <TouchableOpacity 
             style={[styles.circularButton, { backgroundColor: colors.secondary }]} 

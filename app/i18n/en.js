@@ -77,6 +77,8 @@ export default {
     globalTrend: 'Global market trend',
     newCard: 'New card',
     searchPlaceholder: 'Search for a card...',
+    scanToSearch: 'Scan to search',
+    scanResultsTitle: 'Scan results',
     searching: 'Searching...',
     noResults: 'No results found',
     noPriceYet: 'No price yet',

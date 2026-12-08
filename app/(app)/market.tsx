@@ -10,6 +10,7 @@ import { useCallback } from 'react';
 import { useTheme } from '../lib/ThemeContext';
 import { useThemeColors } from '../lib/ThemeUtils';
 import { supabase, getTopCards, getTopGainers, getTopLosers, getWatchedCards, searchMarketCards, getMyMarketCards } from '../lib/supabase';
+import { beginMarketScan, consumeMarketScan, MARKET_SCAN_EVENT, MarketScanPayload } from '../lib/marketScan';
 import { TabView, TabBar } from 'react-native-tab-view';
 import { useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -121,6 +122,9 @@ export default function MarketScreen() {
   const [isFiltering, setIsFiltering] = useState(false);
   const [filterName, setFilterName] = useState('');
   const [searchFocused, setSearchFocused] = useState(false);
+  const [scanResultsActive, setScanResultsActive] = useState(false);
+  const scanLockRef = useRef(false);
+  const searchRequestRef = useRef(0);
   const [isLoadingFilteredCards, setIsLoadingFilteredCards] = useState(false);
   const [onlyMyCards, setOnlyMyCards] = useState(false);
   const [ownedCardIds, setOwnedCardIds] = useState<Set<string>>(new Set());
@@ -206,6 +210,53 @@ export default function MarketScreen() {
       
       checkLanguageChange();
     }, [])
+  );
+
+  const applyMarketScan = useCallback((payload: MarketScanPayload) => {
+    if (payload.cards && payload.cards.length > 0) {
+      scanLockRef.current = true;
+      setScanResultsActive(true);
+      setSearchQuery('');
+      setIsFiltering(false);
+      setFilterName('');
+      setFilteredCards([]);
+      setSearchResults(payload.cards);
+      setShowSuggestions(true);
+      setIsSearching(false);
+      Keyboard.dismiss();
+      return;
+    }
+    const query = payload.query?.trim() || '';
+    if (query.length >= 2) {
+      scanLockRef.current = false;
+      setScanResultsActive(false);
+      setIsFiltering(false);
+      setFilterName('');
+      setSearchQuery(query);
+      setShowSuggestions(true);
+    }
+  }, []);
+
+  const takeMarketScan = useCallback(() => {
+    const payload = consumeMarketScan();
+    if (payload) applyMarketScan(payload);
+  }, [applyMarketScan]);
+
+  useEffect(() => {
+    const listener = EventRegister.addEventListener(MARKET_SCAN_EVENT, () => {
+      takeMarketScan();
+    });
+    return () => {
+      if (typeof listener === 'string') {
+        EventRegister.removeEventListener(listener);
+      }
+    };
+  }, [takeMarketScan]);
+
+  useFocusEffect(
+    useCallback(() => {
+      takeMarketScan();
+    }, [takeMarketScan])
   );
 
   useEffect(() => {
@@ -321,7 +372,13 @@ export default function MarketScreen() {
 
   // Recherche par nom, en tenant compte des filtres
   useEffect(() => {
+    if (scanLockRef.current && searchQuery.trim().length < 2) {
+      searchRequestRef.current += 1;
+      return;
+    }
+    const requestId = ++searchRequestRef.current;
     const delaySearch = setTimeout(async () => {
+      if (requestId !== searchRequestRef.current) return;
       if (searchQuery.trim().length >= 2) {
         setIsSearching(true);
         const { data, error } = await searchMarketCards({
@@ -329,6 +386,7 @@ export default function MarketScreen() {
           ...marketFilters,
           limit: 20,
         });
+        if (requestId !== searchRequestRef.current) return;
         setSearchResults(!error && data ? data : []);
         setIsSearching(false);
         setShowSuggestions(true);
@@ -387,7 +445,16 @@ export default function MarketScreen() {
     };
   }, [hasCatalogFilters, isFiltering, searchQuery, editionId, marketFilters]);
 
+  const clearScanResults = () => {
+    scanLockRef.current = false;
+    setScanResultsActive(false);
+    setSearchResults([]);
+    setShowSuggestions(false);
+  };
+
   const handleCardSelect = (cardName: string) => {
+    scanLockRef.current = false;
+    setScanResultsActive(false);
     setFilterName(cardName);
     setIsFiltering(true);
     setSearchQuery('');
@@ -686,6 +753,22 @@ export default function MarketScreen() {
 
   const suggestionItems = applyOwnedFilter(searchResults);
 
+  const scanResultsBar = scanResultsActive ? (
+    <View style={[styles.scanResultsBar, { borderBottomColor: colors.border }]}>
+      <Ionicons name="scan-outline" size={16} color={colors.primary} />
+      <Text style={{ flex: 1, color: colors.text.primary, fontWeight: '600', marginLeft: 8 }}>
+        {t('market.scanResultsTitle')}
+      </Text>
+      <TouchableOpacity
+        onPress={clearScanResults}
+        hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+        accessibilityRole="button"
+      >
+        <Ionicons name="close" size={18} color={colors.text.secondary} />
+      </TouchableOpacity>
+    </View>
+  ) : null;
+
   return (
     <View style={[styles.container, { backgroundColor: colors.background }]}>
       <View style={[styles.header, { backgroundColor: colors.background }]}>
@@ -693,23 +776,41 @@ export default function MarketScreen() {
       </View>
       
       {/* Champ de recherche */}
-      <View style={[styles.searchContainer, { backgroundColor: colors.surface }]}>
-        <Ionicons name="search-outline" size={20} color={colors.text.secondary} style={{ marginRight: 8 }} />
-        <TextInput
-          ref={searchInputRef}
-          style={[styles.searchInput, { color: colors.text.primary }]}
-          placeholder={t('market.searchPlaceholder') || "Rechercher une carte..."}
-          placeholderTextColor={colors.text.secondary}
-          value={searchQuery}
-          onChangeText={setSearchQuery}
-          returnKeyType="search"
-          clearButtonMode="while-editing"
-          autoCapitalize="none"
-          autoCorrect={false}
-          onFocus={() => setSearchFocused(true)}
-          onBlur={() => setSearchFocused(false)}
-        />
-
+      <View style={styles.searchRow}>
+        <View style={[styles.searchContainer, { backgroundColor: colors.surface }]}>
+          <Ionicons name="search-outline" size={20} color={colors.text.secondary} style={{ marginRight: 8 }} />
+          <TextInput
+            ref={searchInputRef}
+            style={[styles.searchInput, { color: colors.text.primary }]}
+            placeholder={t('market.searchPlaceholder') || "Rechercher une carte..."}
+            placeholderTextColor={colors.text.secondary}
+            value={searchQuery}
+            onChangeText={(text) => {
+              if (scanLockRef.current) {
+                scanLockRef.current = false;
+                setScanResultsActive(false);
+              }
+              setSearchQuery(text);
+            }}
+            returnKeyType="search"
+            clearButtonMode="while-editing"
+            autoCapitalize="none"
+            autoCorrect={false}
+            onFocus={() => setSearchFocused(true)}
+            onBlur={() => setSearchFocused(false)}
+          />
+        </View>
+        <TouchableOpacity
+          style={[styles.scanSearchButton, { backgroundColor: colors.surface }]}
+          onPress={() => {
+            beginMarketScan();
+            router.push('/scan?intent=market');
+          }}
+          accessibilityRole="button"
+          accessibilityLabel={t('market.scanToSearch')}
+        >
+          <Ionicons name="scan-outline" size={22} color={colors.primary} />
+        </TouchableOpacity>
       </View>
 
       <View style={styles.filterRow}>
@@ -875,13 +976,20 @@ export default function MarketScreen() {
       {/* Suggestions de recherche */}
       {showSuggestions && suggestionItems.length > 0 ? (
         <View style={[styles.suggestionsContainer, { backgroundColor: colors.surface }]}>
+          {scanResultsBar}
           <FlatList
             data={suggestionItems}
             keyExtractor={item => item.card_id}
             renderItem={({ item }) => (
               <TouchableOpacity
                 style={styles.suggestionItem}
-                onPress={() => handleCardSelect(item.card_name)}
+                onPress={() => {
+                  if (scanResultsActive) {
+                    router.push(`/screens/card/${item.card_id}`);
+                    return;
+                  }
+                  handleCardSelect(item.card_name);
+                }}
               >
                 <View style={{ flexDirection: 'row', alignItems: 'center' }}>
                   {item.image_small ? (
@@ -912,10 +1020,15 @@ export default function MarketScreen() {
             keyboardShouldPersistTaps="handled"
           />
         </View>
-      ) : showSuggestions && searchQuery.trim().length >= 2 ? (
+      ) : showSuggestions && (searchQuery.trim().length >= 2 || scanResultsActive) ? (
         <View style={[styles.suggestionsContainer, { backgroundColor: colors.surface }]}>
+          {scanResultsBar}
           <Text style={{ color: colors.text.secondary, padding: 16, textAlign: 'center' }}>
-            {isSearching ? t('market.searching') || 'Recherche en cours...' : t('market.noResults') || 'Aucun résultat trouvé'}
+            {isSearching
+              ? t('market.searching') || 'Recherche en cours...'
+              : onlyMyCards && scanResultsActive
+                ? t('market.noOwnedInMarket')
+                : t('market.noResults') || 'Aucun résultat trouvé'}
           </Text>
         </View>
       ) : null}
@@ -1041,15 +1154,34 @@ const styles = StyleSheet.create({
     fontSize: 28,
     fontWeight: 'bold',
   },
-  searchContainer: {
+  searchRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    margin: 16,
-    marginTop: 0,
+    marginHorizontal: 16,
     marginBottom: 10,
+    gap: 8,
+  },
+  searchContainer: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
     paddingHorizontal: 12,
     paddingVertical: 8,
     borderRadius: 8,
+  },
+  scanSearchButton: {
+    width: 56,
+    height: 56,
+    borderRadius: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  scanResultsBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
   filterRow: {
     flexDirection: 'row',
